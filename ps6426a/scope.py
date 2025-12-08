@@ -4,6 +4,7 @@ from picosdk.ps6000a import ps6000a as ps
 from picosdk.PicoDeviceEnums import picoEnum as enums
 from picosdk.PicoDeviceStructs import picoStruct as struct
 from picosdk.functions import assert_pico_ok
+from picosdk.constants import PICO_STATUS
 import threading
 import enum
 import time
@@ -94,6 +95,17 @@ class PicoScope6426A():
         self._data_c_buffers 					= None
         self._data_d_buffers 					= None
         self._overflow 							= False
+
+        # Streaming mode state
+        self._streaming_buffers_a               = None
+        self._streaming_buffers_b               = None
+        self._streaming_buffers_c               = None
+        self._streaming_buffers_d               = None
+        self._streaming_buffer_size             = 0
+        self._streaming_buffer_count            = 0
+        self._streaming_buffer_index            = 0
+        self._streaming_sample_interval_ns      = 0.0
+        self._streaming_total_samples           = 0
 
         self.__signal_generator_on				= False
         self.__signal_generator_filter			= False
@@ -858,7 +870,15 @@ class PicoScope6426A():
             case _:
                 print("Something seems to be quite wrong my friend.")
         return np.array([(x * input_range) / max_adc for x in buffer])
-    
+
+    def convert_millivolt_to_adc(self, millivolt: float, voltage_range: PICO_VOLTAGE) -> int:
+        min_adc, max_adc    = self.adc_limits
+        # Use the official picosdk approach: range value is used as index
+        channelInputRanges = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000]
+        vRange = channelInputRanges[voltage_range.value]
+        adcValue = round((millivolt * max_adc) / vRange)
+        return adcValue
+
     def increment_voltage_range(self, channel: PICO_CHANNEL):
         match channel:
             case PICO_CHANNEL.PICO_CHANNEL_A:
@@ -928,9 +948,19 @@ class PicoScope6426A():
         max_buffer = self.convert_adc_to_millivolt(buffer=self._data_a_buffers[capture_no][1], voltage_range=self._channel_a_range)
         return min_buffer, max_buffer
 
+    def channel_a_data_raw(self, capture_no: int):
+        min_buffer = np.array(self._data_a_buffers[capture_no][0], dtype=np.int16)
+        max_buffer = np.array(self._data_a_buffers[capture_no][1], dtype=np.int16)
+        return min_buffer, max_buffer
+
     def channel_b_data(self, capture_no: int):
         min_buffer = self.convert_adc_to_millivolt(buffer=self._data_b_buffers[capture_no][0], voltage_range=self._channel_b_range)
         max_buffer = self.convert_adc_to_millivolt(buffer=self._data_b_buffers[capture_no][1], voltage_range=self._channel_b_range)
+        return min_buffer, max_buffer
+
+    def channel_b_data_raw(self, capture_no: int):
+        min_buffer = np.array(self._data_b_buffers[capture_no][0], dtype=np.int16)
+        max_buffer = np.array(self._data_b_buffers[capture_no][1], dtype=np.int16)
         return min_buffer, max_buffer
 
     def channel_c_data(self, capture_no: int):
@@ -938,9 +968,19 @@ class PicoScope6426A():
         max_buffer = self.convert_adc_to_millivolt(buffer=self._data_c_buffers[capture_no][1], voltage_range=self._channel_c_range)
         return min_buffer, max_buffer
 
+    def channel_c_data_raw(self, capture_no: int):
+        min_buffer = np.array(self._data_c_buffers[capture_no][0], dtype=np.int16)
+        max_buffer = np.array(self._data_c_buffers[capture_no][1], dtype=np.int16)
+        return min_buffer, max_buffer
+
     def channel_d_data(self, capture_no: int):
         min_buffer = self.convert_adc_to_millivolt(buffer=self._data_d_buffers[capture_no][0], voltage_range=self._channel_d_range)
         max_buffer = self.convert_adc_to_millivolt(buffer=self._data_d_buffers[capture_no][1], voltage_range=self._channel_d_range)
+        return min_buffer, max_buffer
+
+    def channel_d_data_raw(self, capture_no: int):
+        min_buffer = np.array(self._data_d_buffers[capture_no][0], dtype=np.int16)
+        max_buffer = np.array(self._data_d_buffers[capture_no][1], dtype=np.int16)
         return min_buffer, max_buffer
     
     @property
@@ -1058,6 +1098,187 @@ class PicoScope6426A():
         )
         assert_pico_ok(self._status["ps6000aSigGenWaveformDutyCycle"])
         self.__signal_generator_duty_cycle = duty_cycle
+
+    # =========================================================================
+    # STREAMING MODE
+    # =========================================================================
+
+    def _streaming_thread_func(self):
+        """Background thread that polls for streaming data and calls callback."""
+        data_type   = enums.PICO_DATA_TYPE["PICO_INT16_T"]
+        add         = enums.PICO_ACTION["PICO_ADD"]
+        while self._streaming_running:
+            streaming_data_info = struct.PICO_STREAMING_DATA_INFO(PICO_CHANNEL.PICO_CHANNEL_A.value, self._downsample_mode, data_type, 0, 0, 0, 0)
+            trigger_info        = struct.PICO_STREAMING_DATA_TRIGGER_INFO(0, 0, 0)
+
+            status = ps.ps6000aGetStreamingLatestValues (
+                self._scope_handle,
+                ctypes.byref(streaming_data_info),
+                1,
+                ctypes.byref(trigger_info)
+            )
+
+            if streaming_data_info.noOfSamples > 0:
+                n       = streaming_data_info.noOfSamples
+                start   = streaming_data_info.startIndex
+                buf_idx = self._streaming_buffer_index
+                samples = np.array(self._streaming_buffers_a[buf_idx][start:start+n], dtype=np.int16)
+                self._streaming_callback(samples)
+
+            # Buffer full - switch to next
+            if status != PICO_STATUS["PICO_OK"]:
+                self._streaming_buffer_index = (self._streaming_buffer_index + 1) % self._streaming_buffer_count
+                if self._channel_a_active:
+                    ps.ps6000aSetDataBuffer(
+                        self._scope_handle,
+                        PICO_CHANNEL.PICO_CHANNEL_A.value,
+                        ctypes.byref(self._streaming_buffers_a[self._streaming_buffer_index]),
+                        self._streaming_buffer_size,
+                        data_type,
+                        0,
+                        self._downsample_mode,
+                        add
+                    )
+
+    def allocate_streaming_buffers(self, buffer_size: int, buffer_count: int = 10):
+        """Allocate buffers for streaming mode.
+
+        Args:
+            buffer_size: Number of samples per SDK buffer
+            buffer_count: Number of SDK buffers to rotate through
+        """
+        self._streaming_buffer_size = buffer_size
+        self._streaming_buffer_count = buffer_count
+        self._streaming_buffer_index = 0
+        self._streaming_running = False
+        self._streaming_thread = None
+
+        data_type = enums.PICO_DATA_TYPE["PICO_INT16_T"]
+        clear = enums.PICO_ACTION["PICO_CLEAR_ALL"]
+        add = enums.PICO_ACTION["PICO_ADD"]
+
+        action = clear | add
+
+        if self._channel_a_active:
+            self._streaming_buffers_a = ((ctypes.c_int16 * buffer_size) * buffer_count)()
+            self._status["ps6000aSetDataBuffer"] = ps.ps6000aSetDataBuffer(
+                self._scope_handle,
+                PICO_CHANNEL.PICO_CHANNEL_A.value,
+                ctypes.byref(self._streaming_buffers_a[0]),
+                buffer_size,
+                data_type,
+                0,  # waveform index
+                self._downsample_mode,
+                action
+            )
+            assert_pico_ok(self._status["ps6000aSetDataBuffer"])
+            action = add
+
+        if self._channel_b_active:
+            self._streaming_buffers_b = ((ctypes.c_int16 * buffer_size) * buffer_count)()
+            self._status["ps6000aSetDataBuffer"] = ps.ps6000aSetDataBuffer(
+                self._scope_handle,
+                PICO_CHANNEL.PICO_CHANNEL_B.value,
+                ctypes.byref(self._streaming_buffers_b[0]),
+                buffer_size,
+                data_type,
+                0,
+                self._downsample_mode,
+                action
+            )
+            assert_pico_ok(self._status["ps6000aSetDataBuffer"])
+
+        if self._channel_c_active:
+            self._streaming_buffers_c = ((ctypes.c_int16 * buffer_size) * buffer_count)()
+            self._status["ps6000aSetDataBuffer"] = ps.ps6000aSetDataBuffer(
+                self._scope_handle,
+                PICO_CHANNEL.PICO_CHANNEL_C.value,
+                ctypes.byref(self._streaming_buffers_c[0]),
+                buffer_size,
+                data_type,
+                0,
+                self._downsample_mode,
+                action
+            )
+            assert_pico_ok(self._status["ps6000aSetDataBuffer"])
+
+        if self._channel_d_active:
+            self._streaming_buffers_d = ((ctypes.c_int16 * buffer_size) * buffer_count)()
+            self._status["ps6000aSetDataBuffer"] = ps.ps6000aSetDataBuffer(
+                self._scope_handle,
+                PICO_CHANNEL.PICO_CHANNEL_D.value,
+                ctypes.byref(self._streaming_buffers_d[0]),
+                buffer_size,
+                data_type,
+                0,
+                self._downsample_mode,
+                action
+            )
+            assert_pico_ok(self._status["ps6000aSetDataBuffer"])
+
+    def run_streaming(self, callback):
+        """Start continuous streaming acquisition with callback.
+
+        Args:
+            callback: Function called with new samples: callback(samples: np.ndarray)
+            sample_interval_ns: Output sample interval in nanoseconds (after downsampling).
+                               Raw rate = sample_interval_ns / downsample_ratio.
+                               E.g., 40ns with 200x downsample = 0.2ns raw = 5GS/s.
+
+        Note on achieving 5 GS/s in streaming mode:
+            The SDK quantizes the sample interval to achievable values. To get true 5 GS/s
+            (200ps raw), the output interval must be an exact multiple of 200ps * downsample_ratio.
+
+            5 GS/s configurations (10-bit, 1 channel) - all achieve 5.00 GS/s raw:
+              - downsample   8: output  1.6ns -> 625.0 MS/s effective (highest rate, least averaging)
+              - downsample  16: output  3.2ns -> 312.5 MS/s effective
+              - downsample  32: output  6.4ns -> 156.2 MS/s effective (good balance)
+              - downsample  64: output 12.8ns ->  78.1 MS/s effective
+              - downsample 128: output 25.6ns ->  39.1 MS/s effective
+              - downsample 256: output 51.2ns ->  19.5 MS/s effective (most averaging)
+
+            Non-optimal configurations (raw rate < 5 GS/s):
+              - downsample  50: requested 10ns -> actual 12.8ns, raw=256ps = 3.91 GS/s
+              - downsample 100: requested 20ns -> actual 25.6ns, raw=256ps = 3.91 GS/s
+              - downsample 200: requested 40ns -> actual 44.8ns, raw=224ps = 4.46 GS/s
+
+            Formula: For 5 GS/s, use sample_interval_ns = 0.2 * downsample_ratio
+            (where downsample_ratio is a power of 2: 8, 16, 32, 64, 128, 256, ...)
+        """
+        self._streaming_callback = callback
+        # 0.2ns (200ps) raw = 5 GS/s, output interval = 0.2 * downsample_ratio
+        sample_interval = ctypes.c_double(0.2 * self._downsample_ratio)
+
+        # maxPostTriggerSamples is RAW samples, not output samples
+        # buffer_size is output samples, so multiply by downsample_ratio
+        max_raw_samples = self._streaming_buffer_size * self._downsample_ratio
+
+        self._status["ps6000aRunStreaming"] = ps.ps6000aRunStreaming(
+            self._scope_handle,
+            ctypes.byref(sample_interval),
+            enums.PICO_TIME_UNITS["PICO_NS"],
+            0,  # maxPreTriggerSamples
+            max_raw_samples,  # maxPostTriggerSamples (raw samples)
+            0,  # autoStop = False (continuous)
+            self._downsample_ratio,
+            self._downsample_mode
+        )
+        assert_pico_ok(self._status["ps6000aRunStreaming"])
+        self._streaming_sample_interval_ns = sample_interval.value
+        self._streaming_buffer_index = 0
+
+        # Start background polling thread
+        self._streaming_running = True
+        self._streaming_thread = threading.Thread(target=self._streaming_thread_func, daemon=True)
+        self._streaming_thread.start()
+
+    def stop_streaming(self):
+        """Stop streaming acquisition."""
+        self._streaming_running = False
+        if self._streaming_thread:
+            self._streaming_thread.join(timeout=1.0)
+        self._status["ps6000aStop"] = ps.ps6000aStop(self._scope_handle)
+        assert_pico_ok(self._status["ps6000aStop"])
 
     def close(self):
         self._status["ps6000aCloseUnit"] = ps.ps6000aCloseUnit(self._scope_handle)
